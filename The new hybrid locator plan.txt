@@ -1,0 +1,42 @@
+Plan: hybrid locators (role-based by default, CSS by API name for fields, one XPath)
+Context
+The CSS-only refactor (commit cd12b1c) works but took four rounds of fixes: picklist options rendered outside the field, :text-is() failing on inner <span>s, the Convert Lead title being an h1, and the Aura Opportunity Name input. Role-based locators had none of those problems, and the CSS that worked first time was built on Salesforce's own attributes. Goal: use each locator type where it is strongest while keeping the Selenium-style page objects (locators declared at the top of each class).
+
+Ranking: 1) getByRole / getByLabel by default, 2) CSS on stable Salesforce attributes, 3) XPath only where shadow DOM is absent and "the element after this one" is needed.
+
+Changes
+src/pages/BasePage.ts: switch to role-based
+Locator	Now (CSS)	Becomes
+moreActionsButton	lightning-button-menu button:has-text("Show more actions")	highlightsPanel.getByRole("button", { name: "Show more actions" })
+detailsTab / relatedTab	a[data-label="Details"]	page.getByRole("tab", { name: "Details" }) (+ filter({ visible: true }) for the hidden earlier record pages)
+dialogs / modal(title)	[role="dialog"] + h2:text-is()	page.getByRole("dialog", { name: title }), falling back to filter({ has: getByRole("heading", { name, exact: true }) }) if the dialog has no accessible name
+modalSaveButton / modalCancelButton	button[name="SaveEdit"]	openModal.getByRole("button", { name: "Save", exact: true }) (exact so "Save & New" doesn't match)
+runRecordAction button / menu item	button + filter(exactText), [role="menuitem"]	getByRole("button", { name: action, exact: true }), getByRole("menuitem", { name: action, exact: true })
+toasts	[role="status"]	getByRole("status")
+Close duplicate warning	button[title=…], button:has-text(…)	duplicateWarning.getByRole("button", { name: "Close error dialog" })
+relatedList / relatedRecord	h2 span[title=…], a:has-text()	getByRole("heading", { name: listName }) inside article; getByRole("link", { name: recordName })
+openDetailLink	a + filter(exactText)	detailField(label).getByRole("link", { name: linkText, exact: true })
+lookup option	lightning-base-combobox-item:has-text()	getByRole("option", { name: recordName })
+BasePage.ts: keep as CSS (Salesforce attributes)
+field(apiName): [data-target-selection-name="sfdc:RecordField.<API name>"]
+picklist trigger button[role="combobox"] inside the field, and option lightning-base-combobox-item[data-value=…] (API value, independent of label; keep the modal-wide visible search)
+detailField(label): records-record-layout-item[field-label=…]
+duplicateWarning: .forceFormPageError.slds-popover_warning
+inner inputs (input[name="firstName"] etc.)
+src/pages/LeadConvertPage.ts
+dialog: getByRole("dialog").filter({ has: getByRole("heading", { name: "Convert Lead", exact: true }) }) (heading role covers h1/h2, so the h1-vs-h2 issue disappears)
+convertButton: getByRole("button", { name: "Convert", exact: true })
+sectionToggle: getByRole("button", { name }) inside the dialog
+successHeading: getByRole("heading", { name: "Your lead has been converted" })
+recordLink: getByRole("link", { name: recordName }).first()
+Keep the XPath for opportunityNameInput.
+Other page objects (AccountPage, ContactPage, LeadPage, OpportunityPage)
+Same pattern: field locators stay CSS by API name; any button/link/heading/tab locator moves to getByRole.
+
+Helpers
+exactText() and css() stay only where still used (CSS attribute values); remove exactText if nothing uses it after the switch. Update the header comment in BasePage to describe the hybrid rule.
+
+Verification
+npx tsc --noEmit for types.
+Run the full e2e suite (npx playwright test) and the smoke-tagged subset used in CI.
+On failures, check the role/name with Playwright's trace viewer or page.getByRole(...) in codegen before changing it back to CSS.

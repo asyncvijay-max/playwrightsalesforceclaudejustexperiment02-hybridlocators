@@ -1,11 +1,10 @@
 import { Locator, Page, expect } from "@playwright/test";
-import { css, exactText } from "./BasePage";
 
 type Section = "Account" | "Contact" | "Opportunity";
 
 /**
  * The Convert Lead popup and the success screen that replaces it.
- * This popup is not a record-edit form (no API-name attributes), so fields are found by label.
+ * Role-based locators throughout, except the one XPath for the Opportunity Name input.
  */
 export class LeadConvertPage {
   // ---- Locators ----
@@ -16,27 +15,28 @@ export class LeadConvertPage {
   readonly successHeading: Locator;
 
   constructor(private readonly page: Page) {
-    const dialogs = page.locator('[role="dialog"]').filter({ visible: true });
-    this.dialog = dialogs.filter({
-      has: page.locator("h1").filter({ hasText: exactText("Convert Lead") }),
-    });
-    this.convertButton = this.dialog.locator("button").filter({ hasText: exactText("Convert") });
+    this.dialog = page.getByRole("dialog", { name: "Convert Lead" });
+    this.convertButton = this.dialog.getByRole("button", { name: "Convert", exact: true });
     // An Aura input (light DOM, so XPath works here). Its label ("Opportunity Name*") points to the
     // input through a generated id, so take the first input after the label. CSS can't say "after".
     this.opportunityNameInput = this.dialog.locator(
       'xpath=.//label[starts-with(normalize-space(.), "Opportunity Name")]/following::input[1]',
     );
-    // After Convert, Salesforce swaps in a different dialog with its own title.
-    this.successHeading = page
-      .locator(':is(h1, h2, h3):has-text("Your lead has been converted")')
-      .filter({ visible: true });
-    this.successDialog = dialogs.filter({ has: this.successHeading });
+    // After Convert, Salesforce swaps in a different dialog with its own name.
+    this.successDialog = page.getByRole("dialog", { name: "Your lead has been converted" });
+    this.successHeading = this.successDialog.getByRole("heading", {
+      name: "Your lead has been converted",
+    });
   }
 
-  /** The button that expands / collapses a section (Account, Contact, Opportunity). */
+  /** A section of the popup (Account, Contact, Opportunity). */
+  section(name: Section): Locator {
+    return this.dialog.getByRole("group", { name });
+  }
+
+  /** The button that expands / collapses a section. */
   sectionToggle(name: Section): Locator {
-    // Each section's heading (an h2) holds a toggle button named after the section.
-    return this.dialog.locator("h2 button").filter({ hasText: exactText(name) });
+    return this.section(name).getByRole("button", { name, exact: true });
   }
 
   /**
@@ -44,7 +44,7 @@ export class LeadConvertPage {
    * from the Contact and Opportunity cards, so the record's own title link (first) is used.
    */
   recordLink(recordName: string): Locator {
-    return this.successDialog.locator(`a:has-text("${css(recordName)}")`).first();
+    return this.successDialog.getByRole("link", { name: recordName }).first();
   }
 
   // ---- Actions ----

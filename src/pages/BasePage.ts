@@ -1,13 +1,9 @@
 import { Locator, Page, expect } from "@playwright/test";
 import { formatDate } from "../data/dates";
 
-/**
- * Exact text match for .filter({ hasText }). Use this instead of CSS :text-is(): Salesforce wraps
- * text in inner <span>s, and :text-is() only matches the element that directly holds the text.
- */
-export function exactText(value: string): RegExp {
-  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^\\s*${escaped}\\s*$`);
+/** Escapes a value for use inside a RegExp. */
+export function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Escapes a value for use inside a "quoted" CSS selector string. */
@@ -21,13 +17,16 @@ export function css(value: string): string {
  * generic actions (fill a field, pick a picklist value, pick a lookup record...).
  * Specific pages extend this class and declare their own field locators.
  *
- * Locators are CSS: Playwright's CSS goes into Salesforce's shadow DOM, XPath does not.
- * Form fields are found by API name, e.g. field("Account.Phone"), using the attribute
- * data-target-selection-name="sfdc:RecordField.Account.Phone" that Salesforce puts on each field.
+ * Locator rule (hybrid):
+ *  1. Role-based (getByRole) by default: buttons, tabs, menu items, popups, headings, links.
+ *     They match what the user sees and go into Salesforce's shadow DOM.
+ *  2. CSS on Salesforce's own attributes for form fields and Salesforce components, e.g.
+ *     field("Account.Phone") uses data-target-selection-name="sfdc:RecordField.Account.Phone",
+ *     so label renames and translations don't affect it.
+ *  3. XPath only as a last resort (it can't see into shadow DOM): see LeadConvertPage.
  */
 export class BasePage {
   // ---- Common locators ----
-  readonly dialogs: Locator;
   readonly highlightsPanel: Locator;
   readonly moreActionsButton: Locator;
   readonly detailsTab: Locator;
@@ -42,26 +41,23 @@ export class BasePage {
     readonly objectApiName: string, // used in URLs, e.g. 'Account'
     readonly objectLabel: string, // used in titles, e.g. 'Account' → "New Account"
   ) {
-    this.dialogs = page.locator('[role="dialog"]').filter({ visible: true });
     this.highlightsPanel = page
       .locator("records-highlights2") // ⚠ confirm the tag in your org
       .filter({ visible: true });
-    this.moreActionsButton = this.highlightsPanel.locator(
-      'lightning-button-menu button:has-text("Show more actions")',
-    );
+    this.moreActionsButton = this.highlightsPanel.getByRole("button", {
+      name: /^Show more actions/,
+    });
     // Hidden copies of earlier record pages stay in the DOM, so only visible tabs count.
-    this.detailsTab = page.locator('a[data-label="Details"]').filter({ visible: true }); // ⚠ confirm in your org
-    this.relatedTab = page.locator('a[data-label="Related"]').filter({ visible: true }); // ⚠ confirm in your org
-    this.toasts = page.locator('[role="status"]').filter({ visible: true }); // this org renders toasts with role="status"
+    this.detailsTab = page.getByRole("tab", { name: "Details", exact: true }).filter({ visible: true });
+    this.relatedTab = page.getByRole("tab", { name: "Related", exact: true }).filter({ visible: true });
+    this.toasts = page.getByRole("status").filter({ visible: true }); // this org renders toasts with role="status"
   }
 
   // ---- Popup (New / Edit) ----
 
-  /** A popup found by its exact title, e.g. "New Account" or "Edit Acme Ltd". */
+  /** A popup found by its title, e.g. "New Account" or "Edit Acme Ltd". */
   modal(title: string): Locator {
-    return this.dialogs.filter({
-      has: this.page.locator(`h2:text-is("${css(title)}")`),
-    });
+    return this.page.getByRole("dialog", { name: title });
   }
 
   protected get openModal(): Locator {
@@ -72,11 +68,11 @@ export class BasePage {
   }
 
   get modalSaveButton(): Locator {
-    return this.openModal.locator('button[name="SaveEdit"]'); // ⚠ confirm in your org
+    return this.openModal.getByRole("button", { name: "Save", exact: true }); // exact: not "Save & New"
   }
 
   get modalCancelButton(): Locator {
-    return this.openModal.locator('button[name="CancelEdit"]'); // ⚠ confirm in your org
+    return this.openModal.getByRole("button", { name: "Cancel", exact: true });
   }
 
   async openNew() {
@@ -94,15 +90,35 @@ export class BasePage {
     await expect(this.currentModal).toBeVisible();
   }
 
+  /**
+   * The open record form's Save button, found with CSS on purpose. While the "Similar Records
+   * Exist" warning is open, Salesforce hides the popup from accessibility queries, so a role-based
+   * check would report the popup closed when it is still on screen and nothing was saved.
+   */
+  private get openFormSaveButton(): Locator {
+    return this.page.locator('button[name="SaveEdit"]').filter({ visible: true }); // ⚠ confirm in your org
+  }
+
+  /**
+   * Saves the popup. The duplicate warning can pop up just as Save is clicked and swallow the
+   * click, so close it and click Save again until the popup is really gone.
+   */
   async saveModal() {
-    await this.modalSaveButton.click();
-    await expect(this.openModal).toBeHidden();
+    await expect(async () => {
+      if ((await this.openFormSaveButton.count()) > 0) {
+        await this.closeDuplicateWarning();
+        await this.modalSaveButton.click({ timeout: 5_000 });
+      }
+      // Long enough for a slow save to finish, so a second click can't save the record twice.
+      await expect(this.openFormSaveButton).toHaveCount(0, { timeout: 15_000 });
+    }).toPass({ timeout: 40_000 });
     this.currentModal = undefined;
   }
 
   async cancelModal() {
+    await this.closeDuplicateWarning();
     await this.modalCancelButton.click();
-    await expect(this.openModal).toBeHidden();
+    await expect(this.openFormSaveButton).toHaveCount(0);
     this.currentModal = undefined;
   }
 
@@ -162,7 +178,8 @@ export class BasePage {
   async selectLookup(apiName: string, recordName: string) {
     const input = this.field(apiName).locator('input[role="combobox"]');
     const option = this.openModal
-      .locator(`lightning-base-combobox-item:has-text("${css(recordName)}")`)
+      .getByRole("option")
+      .filter({ hasText: recordName })
       .filter({ hasNotText: "Show more results" })
       .filter({ visible: true });
 
@@ -186,14 +203,18 @@ export class BasePage {
     return this.page.locator(".forceFormPageError.slds-popover_warning").filter({ visible: true });
   }
 
+  /**
+   * Closes every open duplicate warning. Salesforce sometimes stacks two, and the top one
+   * (last in the DOM) covers the close button of the one below, so close from the top down.
+   */
   async closeDuplicateWarning() {
-    if (await this.duplicateWarning.isVisible()) {
+    for (let i = 0; i < 5 && (await this.duplicateWarning.count()) > 0; i++) {
       await this.duplicateWarning
-        .locator('button[title="Close error dialog"], button:has-text("Close error dialog")')
-        .first()
-        .click();
-      await expect(this.duplicateWarning).toBeHidden();
+        .last()
+        .getByRole("button", { name: "Close error dialog" })
+        .click({ timeout: 5_000 });
     }
+    await expect(this.duplicateWarning).toHaveCount(0);
   }
 
   // ---- Record page actions (Edit, Clone, Convert...) ----
@@ -205,7 +226,7 @@ export class BasePage {
   async runRecordAction(action: string) {
     await expect(this.moreActionsButton).toBeVisible(); // wait until the panel has finished loading
 
-    const button = this.highlightsPanel.locator("button").filter({ hasText: exactText(action) });
+    const button = this.highlightsPanel.getByRole("button", { name: action, exact: true });
     if (await button.isVisible()) {
       await button.click();
       return;
@@ -213,9 +234,8 @@ export class BasePage {
 
     await this.moreActionsButton.click();
     await this.page
-      .locator('[role="menuitem"]')
+      .getByRole("menuitem", { name: action, exact: true })
       .filter({ visible: true })
-      .filter({ hasText: exactText(action) })
       .click();
   }
 
@@ -251,8 +271,7 @@ export class BasePage {
   async openDetailLink(label: string, linkText: string) {
     await this.openDetailsTab();
     await this.detailField(label)
-      .locator("a")
-      .filter({ hasText: exactText(linkText) })
+      .getByRole("link", { name: linkText, exact: true })
       .first()
       .click();
   }
@@ -263,17 +282,22 @@ export class BasePage {
     await this.relatedTab.click();
   }
 
-  /** A related list card on the Related tab: "Contacts (1)", "Opportunities (2)"... */
+  /**
+   * A related list card on the Related tab: "Contacts (1)", "Opportunities (2)"...
+   * Matched by the start of its heading, so the record count doesn't matter.
+   */
   relatedList(listName: string): Locator {
     return this.page
       .locator("article")
       .filter({ visible: true })
-      .filter({ has: this.page.locator(`h2 span[title="${css(listName)}"]`) }); // ⚠ confirm in your org
+      .filter({
+        has: this.page.getByRole("heading", { name: new RegExp(`^${escapeRegExp(listName)}\\b`) }),
+      });
   }
 
   /** The link to a record in a related list. The name only needs to be contained (e.g. a last name). */
   relatedRecord(listName: string, recordName: string): Locator {
-    return this.relatedList(listName).locator(`a:has-text("${css(recordName)}")`).first();
+    return this.relatedList(listName).getByRole("link", { name: recordName }).first();
   }
 
   async expectRelatedRecord(listName: string, recordName: string) {
